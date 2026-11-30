@@ -10,14 +10,22 @@ Final corrected BMS fetcher script (IST version).
 - Spike detection requires BOTH: percent threshold and absolute increase.
 - ALL timestamps are in IST (UTC+5:30).
 - Console logs printed for CI visibility.
+
+TLS fingerprint:
+- Uses curl_cffi with a Safari/Edge TLS profile (persistent session).
+- No custom headers are injected — curl_cffi already emits a fully
+  consistent header set matching the TLS handshake (mixing them causes 403).
+- Optional proxy rotation via BMS_PROXIES env var (comma-separated).
 """
 
 import json
-import requests
 import os
 import time
 from datetime import datetime, timedelta, timezone
 from collections import OrderedDict
+
+# ── TLS-impersonating HTTP client (replaces plain requests) ──
+from curl_cffi import requests as cffi_requests
 
 # -----------------------
 # Config (IST)
@@ -48,6 +56,15 @@ API_RETRIES = 3
 API_TIMEOUT = 15
 API_BACKOFF = 2
 
+# TLS / proxy config
+#   safari (default) works. chrome is the WORST profile to impersonate on
+#   Cloudflare-fronted sites — do not switch unless you have data proving
+#   otherwise for this specific endpoint.
+BMS_IMPERSONATE = os.environ.get("BMS_IMPERSONATE", "safari")
+BMS_PROXIES = [
+    p.strip() for p in os.environ.get("BMS_PROXIES", "").split(",") if p.strip()
+]
+
 os.makedirs(BASE_FOLDER, exist_ok=True)
 os.makedirs(LOGS_FOLDER, exist_ok=True)
 
@@ -69,17 +86,47 @@ def save_json(path, data, sort_keys=False):
         json.dump(data, f, indent=2, ensure_ascii=False, sort_keys=sort_keys)
 
 
+# ── TLS-impersonating session (module-level, reused across retries) ──
+_session = None
+_proxy_idx = 0
+
+
+def _get_session():
+    global _session
+    if _session is None:
+        _session = cffi_requests.Session(impersonate=BMS_IMPERSONATE)
+    return _session
+
+
+def _next_proxy():
+    global _proxy_idx
+    if not BMS_PROXIES:
+        return None
+    p = BMS_PROXIES[_proxy_idx % len(BMS_PROXIES)]
+    _proxy_idx += 1
+    return {"http": p, "https": p}
+
+
 def safe_get(url, retries=API_RETRIES, timeout=API_TIMEOUT, backoff=API_BACKOFF):
+    session = _get_session()
     for attempt in range(1, retries + 1):
         try:
-            resp = requests.get(url, timeout=timeout)
+            kwargs = {"timeout": timeout, "allow_redirects": True}
+            proxies = _next_proxy()
+            if proxies:
+                kwargs["proxies"] = proxies
+
+            resp = session.get(url, **kwargs)
             resp.raise_for_status()
             return resp.json()
-        except Exception:
+
+        except Exception as e:
             if attempt < retries:
-                time.sleep(backoff * attempt)
+                time.sleep(backoff * attempt + (0.3 * attempt))
             else:
+                print(f"[WARN] API fetch failed after {retries} tries: {e!r}")
                 return {"movies": []}
+    return {"movies": []}
 
 
 def normalize_release_date(rd):
@@ -117,7 +164,7 @@ def run():
     if not isinstance(month_logs, dict):
         month_logs = {}
 
-    # Fetch API
+    # Fetch API (through TLS-impersonating session)
     data = safe_get(API_URL)
     movies = data.get("movies", []) or []
 
@@ -143,7 +190,7 @@ def run():
         # Likes
         try:
             likes = int(mov.get("likes") or 0)
-        except:
+        except Exception:
             likes = 0
 
         # ---- UPSERT DB ----
@@ -182,7 +229,11 @@ def run():
         old_likes = lastFetch.get(code, {}).get("likes", 0)
         new_likes = likes
 
-        is_first_month = code not in month_logs or not isinstance(month_logs.get(code), dict) or len(month_logs.get(code)) == 0
+        is_first_month = (
+            code not in month_logs
+            or not isinstance(month_logs.get(code), dict)
+            or len(month_logs.get(code)) == 0
+        )
         likes_changed = (old_likes != new_likes)
 
         if is_first_month or likes_changed:
@@ -238,7 +289,9 @@ def run():
     ) if month_logs else 0
 
     total_spikes = sum(len(v) for v in spike_logs.values() if isinstance(v, dict))
-    total_release_changes = sum(len(v) for v in release_changes.values() if isinstance(v, dict))
+    total_release_changes = sum(
+        len(v) for v in release_changes.values() if isinstance(v, dict)
+    )
 
     # ---- METADATA ----
     metadata = load_json(METADATA_FILE, {})
