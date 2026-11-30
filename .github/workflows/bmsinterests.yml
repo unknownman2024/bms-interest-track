@@ -2,8 +2,18 @@ name: BMS Fetcher
 
 on:
   schedule:
-    - cron: "20 * * * *"   # Runs x minutes
+    - cron: "20 * * * *"   # Runs hourly at :20
   workflow_dispatch:
+
+# Required so the GITHUB_TOKEN can push commits back to the repo.
+# Without this, `git push` fails with 403 on scheduled runs.
+permissions:
+  contents: write
+
+# Prevent overlapping runs if a previous one is still executing at the next cron tick.
+concurrency:
+  group: bms-fetcher
+  cancel-in-progress: false
 
 jobs:
   run-bms:
@@ -11,36 +21,68 @@ jobs:
 
     steps:
       - name: Checkout repo
+        id: checkout
         uses: actions/checkout@v4
+        with:
+          # Keep the default token, just make sure we can push
+          persist-credentials: true
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        id: setup-python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
       - name: Install dependencies
+        id: deps
         run: |
-          pip install requests
+          python -m pip install --upgrade pip
+          # curl_cffi provides the TLS-impersonating client used by the script.
+          # requests is kept because some transitive imports may still expect it.
+          pip install curl_cffi requests
+
+      - name: Verify curl_cffi TLS impersonation
+        id: tls-check
+        run: |
+          python - <<'PY'
+          from curl_cffi import requests
+          r = requests.get("https://tls.peet.ws/api/all",
+                           impersonate="safari", timeout=20)
+          j = r.json()
+          print("TLS JA3:", j["tls"]["ja3_hash"])
+          print("HTTP:", j["http_version"])
+          assert j["http_version"] == "h2", "Expected HTTP/2 handshake"
+          PY
 
       - name: Ensure folders exist
+        id: folders
         run: |
           mkdir -p "Bookmyshow Data"
           mkdir -p "Bookmyshow Data/logs"
 
       - name: Run script
+        id: run-script
+        env:
+          # Optional overrides — leave unset for defaults (safari profile, no proxy).
+          # BMS_IMPERSONATE: safari
+          # BMS_PROXIES: "http://user:pass@1.2.3.4:8080,http://5.6.7.8:3128"
+          PYTHONUNBUFFERED: "1"
         run: python3 bmsinterests.py
 
       - name: Stage updated JSON files
+        id: stage
         run: |
           git add -f "Bookmyshow Data" || true
-          
+
       - name: Commit files
+        id: commit
         run: |
           IST_TIME=$(TZ="Asia/Kolkata" date "+%d-%m-%Y %I:%M:%S %p")
           git config --global user.name "GitHub Actions"
           git config --global user.email "actions@github.com"
-
           git commit -m "Auto-update: $IST_TIME" || echo "No changes to commit"
 
       - name: Push changes
+        id: push
         run: git push
