@@ -1,0 +1,79 @@
+name: BMS Fetch
+
+on:
+  # Run every 30 minutes. Adjust as you like.
+  # GitHub's cron uses UTC. :00 and :30 are fine.
+  schedule:
+    - cron: "*/30 * * * *"
+  # Allow manual trigger from the Actions tab
+  workflow_dispatch:
+
+# Prevent overlapping runs (a long run + a new scheduled run both pushing to the repo)
+concurrency:
+  group: bms-fetch
+  cancel-in-progress: false
+
+# Needed to push the updated JSON files back to the repo
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          # Make sure we get the latest data files
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "curl_cffi>=0.7.0"
+
+      - name: Run BMS fetcher
+        env:
+          # Optional — set these as repository secrets if you have them.
+          # If unset, the script just runs with the internal defaults.
+          BMS_PROXIES: ${{ secrets.BMS_PROXIES }}
+          BMS_XFF_IPS: ${{ secrets.BMS_XFF_IPS }}
+          # Optional knobs (uncomment / override as needed)
+          # BMS_IMPERSONATE: "safari"
+          # BMS_ADD_HEADERS: "0"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python bms.py
+
+      - name: Show what changed
+        run: |
+          git status --short
+          echo "-----"
+          ls -la "Bookmyshow Data" || true
+
+      - name: Commit and push changes
+        run: |
+          set -e
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Only stage the data folder — keeps the workflow file itself out of the diff
+          git add "Bookmyshow Data"
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "chore(bms): update $(date -u +'%Y-%m-%d %H:%M UTC')"
+            # Re-sync in case something else pushed while we were running
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || true
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
