@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-BMS fetcher – v3
-- Rotates X-Forwarded-For headers
-- Rotates IPs via a proxy pool (optional)
-- Uses curl_cffi TLS impersonation ladder (safari → edge → chrome)
-- Logs the exact Worker response body on 500/4xx for diagnosis
-- Only hits the single Workers URL provided
+BMS fetcher – v4
+- Hits ONLY the Workers URL (hard-coded in API_URL)
+- Long timeout (default 60s per attempt) for slow Worker responses
+- 5 attempts per TLS profile with exponential backoff + jitter
+- Rotates X-Forwarded-For and proxies (if provided) on every attempt
+- Prints the exact Worker body on any >=400 status
 """
 
 import json
@@ -21,8 +21,9 @@ from curl_cffi import requests as cffi_requests
 # Config
 # -----------------------
 IST = timezone(timedelta(hours=5, minutes=30))
+
 BASE_FOLDER = "Bookmyshow Data"
-API_URL = "https://upcomingbms.text2024mail.workers.dev/?pages=10"
+API_URL = "https://upcomingbms.text2024mail.workers.dev/?pages=10"  # ONLY this URL is fetched
 
 MOVIES_DB_FILE = os.path.join(BASE_FOLDER, "moviesdb.json")
 LAST_FETCH_FILE = os.path.join(BASE_FOLDER, "lastFetch.json")
@@ -38,19 +39,18 @@ month_log_file = os.path.join(LOGS_FOLDER, f"{month_key}.json")
 
 PERCENT_SPIKE = 50
 ABS_SPIKE = 1000
-API_RETRIES = 3
-API_TIMEOUT = 15
-API_BACKOFF = 2
+
+# ── Timing / retry config (tuned for slow Workers) ──
+# A cold Worker + slow upstream BMS call can easily take 20-40s.
+API_TIMEOUT = int(os.environ.get("BMS_TIMEOUT", "60"))       # seconds per attempt
+API_RETRIES = int(os.environ.get("BMS_RETRIES", "5"))        # attempts per TLS profile
+API_BACKOFF_BASE = float(os.environ.get("BMS_BACKOFF_BASE", "3.0"))  # first sleep
+API_BACKOFF_MAX = float(os.environ.get("BMS_BACKOFF_MAX", "20.0"))   # cap on sleep
 
 # ── Rotation pools ──
-# Load proxies from env: BMS_PROXIES="http://user:pass@host1:port,http://user:pass@host2:port"
 BMS_PROXIES = [p.strip() for p in os.environ.get("BMS_PROXIES", "").split(",") if p.strip()]
-
-# Load custom XFF IPs from env: BMS_XFF_IPS="1.2.3.4,5.6.7.8"
-# If empty, the script generates random public-looking IPv4s.
 _CUSTOM_XFF_IPS = [ip.strip() for ip in os.environ.get("BMS_XFF_IPS", "").split(",") if ip.strip()]
 
-# TLS ladder
 _IMPERSONATE_LADDER = ["safari", "edge", "chrome"]
 
 os.makedirs(BASE_FOLDER, exist_ok=True)
@@ -72,12 +72,9 @@ def save_json(path, data, sort_keys=False):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False, sort_keys=sort_keys)
 
-# ── X-Forwarded-For rotation ──
 def _random_ipv4():
-    """Generate a random public-looking IPv4 address."""
     while True:
         parts = [random.randint(1, 254) for _ in range(4)]
-        # Skip private / reserved ranges
         if parts[0] in (10, 127, 169, 172, 192):
             continue
         if parts[0] == 172 and 16 <= parts[1] <= 31:
@@ -87,27 +84,21 @@ def _random_ipv4():
         return ".".join(map(str, parts))
 
 def _next_xff():
-    """Return a rotating X-Forwarded-For IP."""
     if _CUSTOM_XFF_IPS:
         return random.choice(_CUSTOM_XFF_IPS)
     return _random_ipv4()
 
-# ── Proxy rotation ──
 _proxy_idx = 0
-
 def _next_proxy():
     global _proxy_idx
     if not BMS_PROXIES:
         return None
     p = BMS_PROXIES[_proxy_idx % len(BMS_PROXIES)]
     _proxy_idx += 1
-    # curl_cffi expects a dict with both http and https keys.
     return {"http": p, "https": p}
 
-# ── Session management ──
 _session = None
 _session_profile = None
-
 def _get_session(profile):
     global _session, _session_profile
     if _session is None or _session_profile != profile:
@@ -115,62 +106,71 @@ def _get_session(profile):
         _session_profile = profile
     return _session
 
-def _attempt_fetch(profile, url, timeout):
-    """One full fetch attempt using the given profile + rotating XFF/proxy."""
+def _backoff(attempt):
+    """
+    Exponential backoff with jitter, capped at API_BACKOFF_MAX.
+    Attempt 1 -> ~3-6s, 2 -> ~6-12s, 3 -> ~12-18s, 4 -> ~18-20s, 5 -> ~20s
+    """
+    exp = API_BACKOFF_BASE * (2 ** (attempt - 1))
+    jitter = random.uniform(0, API_BACKOFF_BASE)
+    return min(exp + jitter, API_BACKOFF_MAX)
+
+def _attempt_fetch(profile, url):
+    """One fetch attempt. Returns parsed JSON or raises."""
     session = _get_session(profile)
+    xff = _next_xff()
 
-    headers = {
-        "X-Forwarded-For": _next_xff(),
-    }
     kwargs = {
-        "timeout": timeout,
+        "timeout": API_TIMEOUT,
         "allow_redirects": False,
-        "headers": headers,
+        "headers": {"X-Forwarded-For": xff},
     }
-
     proxies = _next_proxy()
     if proxies:
         kwargs["proxies"] = proxies
 
+    started = time.monotonic()
     resp = session.get(url, **kwargs)
+    elapsed = time.monotonic() - started
     status = resp.status_code
 
-    # Log the body on any error so the real Worker error is visible.
     if status >= 400:
         body = (resp.text or "")[:1000].replace("\n", " ")
-        print(f"[HTTP {status}] profile={profile} xff={headers['X-Forwarded-For']} body={body!r}")
+        print(f"[HTTP {status}] profile={profile} xff={xff} elapsed={elapsed:.1f}s body={body!r}")
 
     if status in (301, 302, 303, 307, 308):
         loc = resp.headers.get("Location", "")
-        raise RuntimeError(f"redirected to {loc!r} (possible CF challenge)")
+        raise RuntimeError(f"redirect {status} -> {loc!r} (possible CF challenge)")
 
     resp.raise_for_status()
-    return resp.json()
+    data = resp.json()
+    print(f"[OK] profile={profile} status={status} elapsed={elapsed:.1f}s")
+    return data
 
-def safe_get(url, retries=API_RETRIES, timeout=API_TIMEOUT, backoff=API_BACKOFF):
+def safe_get(url):
     """
-    Try each TLS profile in order. For each profile, perform up to `retries`
-    attempts. Each attempt rotates both X-Forwarded-For and the proxy (if any).
+    Try each TLS profile. For each, up to API_RETRIES attempts with
+    exponential backoff + jitter between them. Each attempt rotates
+    XFF and proxy (if any).
     """
     last_err = None
     for profile in _IMPERSONATE_LADDER:
-        print(f"[TLS] trying impersonate={profile}")
-        for attempt in range(1, retries + 1):
+        print(f"[TLS] trying impersonate={profile} (timeout={API_TIMEOUT}s, retries={API_RETRIES})")
+        for attempt in range(1, API_RETRIES + 1):
             try:
-                data = _attempt_fetch(profile, url, timeout)
-                print(f"[OK] profile={profile} attempt={attempt}")
-                return data
+                return _attempt_fetch(profile, url)
             except Exception as e:
                 last_err = e
-                print(f"[WARN] profile={profile} attempt={attempt}/{retries} failed: {e!r}")
-                if attempt < retries:
-                    sleep = backoff * attempt + 0.3 * attempt
-                    time.sleep(sleep)
-    print(f"[FATAL] All TLS profiles failed. Last error: {last_err!r}")
+                print(f"[WARN] profile={profile} attempt={attempt}/{API_RETRIES} failed: {e!r}")
+                if attempt < API_RETRIES:
+                    sleep_s = _backoff(attempt)
+                    print(f"[WAIT] sleeping {sleep_s:.1f}s before retry")
+                    time.sleep(sleep_s)
+    print(f"[FATAL] all profiles + retries exhausted. Last error: {last_err!r}")
     return {"movies": []}
 
 # -----------------------
-# Main logic (unchanged from v2 except calling safe_get)
+# Main logic (unchanged)
 # -----------------------
 def normalize_release_date(rd):
     if not rd or not isinstance(rd, str):
@@ -200,6 +200,7 @@ def run():
 
     data = safe_get(API_URL)
     movies = data.get("movies", []) or []
+    print(f"[FETCH] returned {len(movies)} movie(s)")
 
     logs_written = 0
     spikes_found = 0
@@ -282,7 +283,7 @@ def run():
                 "percent_change": round(percent_change, 2),
             }
             spikes_found += 1
-            print(f"[SPIKE] {code} {movie_name} → +{abs_change} ({percent_change:.2f}%)")
+            print(f"[SPIKE] {code} {movie_name} -> +{abs_change} ({percent_change:.2f}%)")
 
         moviesdb[code]["likes"] = new_likes
         lastFetch[code] = {
