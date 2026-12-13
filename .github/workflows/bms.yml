@@ -2,6 +2,8 @@ name: BMS Fetch
 
 on:
   schedule:
+    # Every 30 minutes. 48 runs/day max — fits your 20–30 hits/day budget
+    # with room to spare (only successful runs hit ZenRows).
     - cron: "*/30 * * * *"
   workflow_dispatch:
 
@@ -15,7 +17,9 @@ permissions:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 20   # bumped: 3 profiles × 5 retries × up to 60s + backoff
+    # ZenRows can take up to 3 min per attempt × 3 retries + backoff.
+    # 20 min is plenty; the cron interval keeps runs from stacking.
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repo
@@ -33,18 +37,18 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install "curl_cffi>=0.7.0"
+          # ★ requests is now a hard dependency (ZenRows client).
+          #   urllib3 ships with requests; pinning it prevents silent
+          #   breaking changes in Retry/HTTPAdapter.
+          pip install "requests>=2.31.0" "urllib3>=2.0.0,<3"
 
       - name: Run BMS fetcher
         env:
-          BMS_PROXIES: ${{ secrets.BMS_PROXIES }}
-          BMS_XFF_IPS: ${{ secrets.BMS_XFF_IPS }}
-          # Tuning — change here instead of the script
-          BMS_TIMEOUT: "60"
-          BMS_RETRIES: "5"
-          BMS_BACKOFF_BASE: "3"
-          BMS_BACKOFF_MAX: "20"
           PYTHONUNBUFFERED: "1"
+          # Optional: move the ZenRows key out of source and into a secret.
+          # If you set the ZENROWS_API_KEY repo secret, the script will
+          # pick it up (see note below).
+          # ZENROWS_API_KEY: ${{ secrets.ZENROWS_API_KEY }}
         run: python bms.py
 
       - name: Show what changed
