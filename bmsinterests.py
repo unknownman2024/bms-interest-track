@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
 """
-Final corrected BMS fetcher script (IST version) — v2
-
-Fixes applied on top of v1:
-- Logs the Worker response body on non-2xx (esp. 500) so the real
-  Worker error is visible instead of being swallowed as {"movies": []}.
-- Disables auto-redirects so a Cloudflare challenge (which can surface
-  as 500/302) is not silently followed.
-- Impersonation ladder (safari → edge → chrome) — next profile tried
-  only after all retries on the current one fail.
-- Optional header injection via BMS_ADD_HEADERS=1 (off by default,
-  since mixing headers with the Safari TLS profile caused 403 before).
-- Persistent session (no per-retry reconnect).
+BMS fetcher – v3
+- Rotates X-Forwarded-For headers
+- Rotates IPs via a proxy pool (optional)
+- Uses curl_cffi TLS impersonation ladder (safari → edge → chrome)
+- Logs the exact Worker response body on 500/4xx for diagnosis
+- Only hits the single Workers URL provided
 """
 
 import json
 import os
+import random
 import time
 from datetime import datetime, timedelta, timezone
 from collections import OrderedDict
@@ -23,10 +18,9 @@ from collections import OrderedDict
 from curl_cffi import requests as cffi_requests
 
 # -----------------------
-# Config (IST)
+# Config
 # -----------------------
 IST = timezone(timedelta(hours=5, minutes=30))
-
 BASE_FOLDER = "Bookmyshow Data"
 API_URL = "https://upcomingbms.text2024mail.workers.dev/?pages=10"
 
@@ -44,31 +38,27 @@ month_log_file = os.path.join(LOGS_FOLDER, f"{month_key}.json")
 
 PERCENT_SPIKE = 50
 ABS_SPIKE = 1000
-
 API_RETRIES = 3
 API_TIMEOUT = 15
 API_BACKOFF = 2
 
-# TLS / proxy config
-BMS_IMPERSONATE = os.environ.get("BMS_IMPERSONATE", "").strip()
+# ── Rotation pools ──
+# Load proxies from env: BMS_PROXIES="http://user:pass@host1:port,http://user:pass@host2:port"
 BMS_PROXIES = [p.strip() for p in os.environ.get("BMS_PROXIES", "").split(",") if p.strip()]
-BMS_ADD_HEADERS = os.environ.get("BMS_ADD_HEADERS", "").strip().lower() in ("1", "true", "yes")
-BMS_REFERER = os.environ.get("BMS_REFERER", "https://www.bookmyshow.com/")
+
+# Load custom XFF IPs from env: BMS_XFF_IPS="1.2.3.4,5.6.7.8"
+# If empty, the script generates random public-looking IPv4s.
+_CUSTOM_XFF_IPS = [ip.strip() for ip in os.environ.get("BMS_XFF_IPS", "").split(",") if ip.strip()]
+
+# TLS ladder
+_IMPERSONATE_LADDER = ["safari", "edge", "chrome"]
 
 os.makedirs(BASE_FOLDER, exist_ok=True)
 os.makedirs(LOGS_FOLDER, exist_ok=True)
 
-# FIX: ladder — try these in order until one works
-IMPERSONATE_LADDER = [BMS_IMPERSONATE] if BMS_IMPERSONATE else ["safari", "edge", "chrome"]
-
-# FIX: optional header set, only injected when BMS_ADD_HEADERS=1
-_BROWSER_HEADERS = {
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Referer": BMS_REFERER,
-}
-
-
+# -----------------------
+# Helpers
+# -----------------------
 def load_json(path, default):
     if os.path.exists(path):
         try:
@@ -78,32 +68,32 @@ def load_json(path, default):
             return default
     return default
 
-
 def save_json(path, data, sort_keys=False):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False, sort_keys=sort_keys)
 
+# ── X-Forwarded-For rotation ──
+def _random_ipv4():
+    """Generate a random public-looking IPv4 address."""
+    while True:
+        parts = [random.randint(1, 254) for _ in range(4)]
+        # Skip private / reserved ranges
+        if parts[0] in (10, 127, 169, 172, 192):
+            continue
+        if parts[0] == 172 and 16 <= parts[1] <= 31:
+            continue
+        if parts[0] == 192 and parts[1] == 168:
+            continue
+        return ".".join(map(str, parts))
 
-# ── TLS-impersonating session management ──
-_session = None
-_session_profile = None
+def _next_xff():
+    """Return a rotating X-Forwarded-For IP."""
+    if _CUSTOM_XFF_IPS:
+        return random.choice(_CUSTOM_XFF_IPS)
+    return _random_ipv4()
+
+# ── Proxy rotation ──
 _proxy_idx = 0
-
-
-def _build_session(profile):
-    s = cffi_requests.Session(impersonate=profile)
-    if BMS_ADD_HEADERS:
-        s.headers.update(_BROWSER_HEADERS)
-    return s
-
-
-def _get_session(profile):
-    global _session, _session_profile
-    if _session is None or _session_profile != profile:
-        _session = _build_session(profile)
-        _session_profile = profile
-    return _session
-
 
 def _next_proxy():
     global _proxy_idx
@@ -111,13 +101,33 @@ def _next_proxy():
         return None
     p = BMS_PROXIES[_proxy_idx % len(BMS_PROXIES)]
     _proxy_idx += 1
+    # curl_cffi expects a dict with both http and https keys.
     return {"http": p, "https": p}
 
+# ── Session management ──
+_session = None
+_session_profile = None
+
+def _get_session(profile):
+    global _session, _session_profile
+    if _session is None or _session_profile != profile:
+        _session = cffi_requests.Session(impersonate=profile)
+        _session_profile = profile
+    return _session
 
 def _attempt_fetch(profile, url, timeout):
-    """One full fetch attempt using the given impersonation profile."""
+    """One full fetch attempt using the given profile + rotating XFF/proxy."""
     session = _get_session(profile)
-    kwargs = {"timeout": timeout, "allow_redirects": False}  # FIX: no auto redirects
+
+    headers = {
+        "X-Forwarded-For": _next_xff(),
+    }
+    kwargs = {
+        "timeout": timeout,
+        "allow_redirects": False,
+        "headers": headers,
+    }
+
     proxies = _next_proxy()
     if proxies:
         kwargs["proxies"] = proxies
@@ -125,27 +135,25 @@ def _attempt_fetch(profile, url, timeout):
     resp = session.get(url, **kwargs)
     status = resp.status_code
 
-    # FIX: log body on error so the real Worker error is visible
+    # Log the body on any error so the real Worker error is visible.
     if status >= 400:
-        body = (resp.text or "")[:800].replace("\n", " ")
-        print(f"[HTTP {status}] profile={profile} body={body!r}")
+        body = (resp.text or "")[:1000].replace("\n", " ")
+        print(f"[HTTP {status}] profile={profile} xff={headers['X-Forwarded-For']} body={body!r}")
 
     if status in (301, 302, 303, 307, 308):
         loc = resp.headers.get("Location", "")
-        print(f"[REDIRECT {status}] profile={profile} -> {loc}")
-        raise RuntimeError(f"redirected to {loc!r} (likely a CF challenge)")
+        raise RuntimeError(f"redirected to {loc!r} (possible CF challenge)")
 
     resp.raise_for_status()
     return resp.json()
 
-
 def safe_get(url, retries=API_RETRIES, timeout=API_TIMEOUT, backoff=API_BACKOFF):
     """
-    Try each profile in the ladder. For each profile, do up to `retries`
-    attempts. First profile that returns JSON wins.
+    Try each TLS profile in order. For each profile, perform up to `retries`
+    attempts. Each attempt rotates both X-Forwarded-For and the proxy (if any).
     """
     last_err = None
-    for profile in IMPERSONATE_LADDER:
+    for profile in _IMPERSONATE_LADDER:
         print(f"[TLS] trying impersonate={profile}")
         for attempt in range(1, retries + 1):
             try:
@@ -156,11 +164,14 @@ def safe_get(url, retries=API_RETRIES, timeout=API_TIMEOUT, backoff=API_BACKOFF)
                 last_err = e
                 print(f"[WARN] profile={profile} attempt={attempt}/{retries} failed: {e!r}")
                 if attempt < retries:
-                    time.sleep(backoff * attempt + 0.3 * attempt)
-    print(f"[WARN] All TLS profiles failed. Last error: {last_err!r}")
+                    sleep = backoff * attempt + 0.3 * attempt
+                    time.sleep(sleep)
+    print(f"[FATAL] All TLS profiles failed. Last error: {last_err!r}")
     return {"movies": []}
 
-
+# -----------------------
+# Main logic (unchanged from v2 except calling safe_get)
+# -----------------------
 def normalize_release_date(rd):
     if not rd or not isinstance(rd, str):
         return None
@@ -169,17 +180,15 @@ def normalize_release_date(rd):
         return rd
     return None
 
-
 def movie_sort_key(movie):
     rd = movie.get("releaseDate")
     return rd if rd else "9999-12-31"
-
 
 def run():
     if not os.path.isfile(month_log_file):
         with open(month_log_file, "w", encoding="utf-8") as f:
             json.dump({"_created": timestamp}, f, indent=2)
-        print(f"[MONTH LOG] Created new file: {month_log_file}")
+        print(f"[MONTH LOG] Created: {month_log_file}")
 
     moviesdb = load_json(MOVIES_DB_FILE, {})
     lastFetch = load_json(LAST_FETCH_FILE, {})
@@ -273,7 +282,7 @@ def run():
                 "percent_change": round(percent_change, 2),
             }
             spikes_found += 1
-            print(f"[SPIKE] {code} {movie_name} → +{abs_change} ({percent_change:.2f}%) IST")
+            print(f"[SPIKE] {code} {movie_name} → +{abs_change} ({percent_change:.2f}%)")
 
         moviesdb[code]["likes"] = new_likes
         lastFetch[code] = {
@@ -329,7 +338,6 @@ def run():
     print(f"Release date changes this run: {release_changes_count}")
     print(f"Monthly log file: {month_log_file} (entries: {month_log_total})")
     print("=======================\n")
-
 
 if __name__ == "__main__":
     run()
